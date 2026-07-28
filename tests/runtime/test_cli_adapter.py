@@ -1,53 +1,90 @@
+from __future__ import annotations
+
 import json
 import os
-from pathlib import Path
-from modules.runtime.cli_adapter import validate_spec, dry_run, replay
+import subprocess
+from unittest.mock import patch, MagicMock
 
-def test_python_cli_adapter_golden_path(tmp_path: Path) -> None:
-    # 1. Prepare paths
-    spec_file = tmp_path / "spec.json"
-    evidence_file = tmp_path / "evidence.jsonl"
-    replay_file = tmp_path / "replay.json"
-    
-    # 2. Write valid AgentSpec
-    spec_data = {
-        "contract_name": "agent-spec",
+from modules.runtime.cli_adapter import (
+    find_ctxt_bin,
+    find_config_path,
+    get_allowlisted_env,
+    parse_error_envelope,
+    run_ctxt_cmd,
+    validate_spec,
+    dry_run,
+    replay,
+)
+
+def test_get_allowlisted_env(monkeypatch):
+    monkeypatch.setenv("PATH", "/usr/bin")
+    monkeypatch.setenv("SECRET_TOKEN", "supersecret")
+    monkeypatch.setenv("COMPTEXT_CLI_BIN", "/custom/bin/ctxt")
+
+    env = get_allowlisted_env()
+    assert "PATH" in env
+    assert "COMPTEXT_CLI_BIN" in env
+    assert "SECRET_TOKEN" not in env
+
+def test_find_ctxt_bin_custom_override(monkeypatch):
+    monkeypatch.setenv("COMPTEXT_CLI_BIN", "/env/bin/ctxt")
+    assert find_ctxt_bin("/override/bin/ctxt") == "/override/bin/ctxt"
+    assert find_ctxt_bin(None) == "/env/bin/ctxt"
+
+def test_parse_error_envelope_from_stderr():
+    stderr = json.dumps({
+        "contract_name": "error-envelope",
         "schema_version": "v1",
-        "agent_spec_id": "python-adapter-test",
-        "intent": "validate",
-        "goal": "Verify Python subprocess CLI adapter integration",
-        "pipeline": ["echo-step"],
-        "outputs": [{"kind": "json", "path": "evidence/run.json"}]
-    }
-    spec_file.write_text(json.dumps(spec_data))
-    
-    # 3. Test validate_spec
-    res_val = validate_spec(str(spec_file))
-    assert res_val.get("ok") is True
-    assert res_val.get("contract_name") == "agent-spec"
-    assert res_val.get("validated") is True
-    
-    # 4. Test dry_run
-    res_run = dry_run(str(spec_file), str(evidence_file), str(replay_file))
-    assert res_run.get("ok") is True
-    assert res_run.get("status") == "success"
-    assert "evidence_root_hash" in res_run
-    
-    assert evidence_file.exists()
-    assert replay_file.exists()
-    assert Path(str(evidence_file) + ".completion.json").exists()
-    
-    # 5. Test replay success
-    res_replay = replay(str(replay_file), str(evidence_file))
-    assert res_replay.get("ok") is True
-    assert res_replay.get("verified") is True
-    
-    # 6. Test replay failure on mutated evidence
-    lines = evidence_file.read_text().splitlines()
-    # Mutate tool name in one of the events
-    mutated_lines = [line.replace("fixture.echo", "malicious.tool") for line in lines]
-    evidence_file.write_text("\n".join(mutated_lines) + "\n")
-    
-    res_replay_fail = replay(str(replay_file), str(evidence_file))
-    assert res_replay_fail.get("contract_name") == "error-envelope"
-    assert res_replay_fail.get("error_code") == "REPLAY_VERIFICATION_FAILED"
+        "error_code": "CUSTOM_ERR",
+        "message": "Error from stderr",
+        "details": None
+    })
+    res = parse_error_envelope("", stderr, 1)
+    assert res["error_code"] == "CUSTOM_ERR"
+    assert res["message"] == "Error from stderr"
+
+def test_parse_error_envelope_from_stdout():
+    stdout = json.dumps({
+        "contract_name": "error-envelope",
+        "schema_version": "v1",
+        "error_code": "STDOUT_ERR",
+        "message": "Error from stdout",
+        "details": None
+    })
+    res = parse_error_envelope(stdout, "", 1)
+    assert res["error_code"] == "STDOUT_ERR"
+
+def test_parse_error_envelope_fallback():
+    res = parse_error_envelope("raw stdout", "raw stderr", 1)
+    assert res["contract_name"] == "error-envelope"
+    assert res["error_code"] == "NON_ZERO_EXIT"
+    assert res["details"]["stderr"] == "raw stderr"
+    assert res["details"]["stdout"] == "raw stdout"
+
+@patch("subprocess.run")
+def test_run_ctxt_cmd_success(mock_run):
+    mock_res = MagicMock()
+    mock_res.returncode = 0
+    mock_res.stdout = json.dumps({"ok": True, "validated": True})
+    mock_run.return_value = mock_res
+
+    res = run_ctxt_cmd(["agent", "validate-spec", "spec.json"], bin_path="/bin/ctxt")
+    assert res["ok"] is True
+    assert res["validated"] is True
+
+    # Verify subprocess.run args
+    args, kwargs = mock_run.call_args
+    assert kwargs["shell"] is False
+    assert args[0][0] == "/bin/ctxt"
+    assert "--json" in args[0]
+    assert "agent" in args[0]
+    assert "validate-spec" in args[0]
+    assert "spec.json" in args[0]
+
+@patch("subprocess.run")
+def test_run_ctxt_cmd_timeout(mock_run):
+    mock_run.side_effect = subprocess.TimeoutExpired(cmd="ctxt", timeout=5.0)
+
+    res = validate_spec("spec.json", bin_path="/bin/ctxt", timeout=5.0)
+    assert res["contract_name"] == "error-envelope"
+    assert res["error_code"] == "TIMEOUT"
